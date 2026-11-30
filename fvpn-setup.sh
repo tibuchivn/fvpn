@@ -454,6 +454,52 @@ connecting() {  # another `fvpn up` is still inside its FortiToken approval wind
   [ "$(/bin/date +%s)" -le "$dl" ]
 }
 
+# openfortivpn's stdout is block-buffered when it is redirected into the log (verified on this
+# box: a run killed after 20s had written zero bytes), so a connection attempt that never gets a
+# TCP connection leaves NOTHING behind - and the helper used to print "approve the FortiToken
+# push" before even dialling, so the user waits for a push the gateway was never asked to send.
+# Mobile hotspots and guest Wi-Fi silently blackhole VPN gateways; a quick TCP probe turns that
+# silence into a diagnosis. Two attempts, so one dropped SYN cannot block a healthy VPN.
+preflight_gateway() {
+  local host port addr i
+  host=$(/usr/bin/awk -F' *= *' '$1=="host"{print $2; exit}' "$CONF")
+  port=$(/usr/bin/awk -F' *= *' '$1=="port"{print $2; exit}' "$CONF"); port=${port:-443}
+  addr=$(/usr/bin/dscacheutil -q host -a name "$host" 2>/dev/null \
+         | /usr/bin/awk '/^ip_address:/ && $2 !~ /:/{print $2; exit}')
+  [ -n "$addr" ] || addr=$(/usr/bin/dscacheutil -q host -a name "$host" 2>/dev/null \
+         | /usr/bin/awk '/^ip_address:/{print $2; exit}')
+  if [ -z "$addr" ]; then
+    echo "ERROR: cannot resolve $host - the login was never sent, so no FortiToken push was requested." >&2
+    echo "       check DNS and the uplink, then retry: fvpn up $name" >&2
+    return 1
+  fi
+  for i in 1 2; do
+    if /usr/bin/nc -z -G 5 -w 3 "$addr" "$port" >/dev/null 2>&1; then
+      echo "gateway $host answers at $addr:$port"
+      return 0
+    fi
+    /bin/sleep 1
+  done
+  echo "ERROR: no TCP connection to $host ($addr:$port) from this network." >&2
+  echo "       The login was never sent, so the gateway did not push anything to your phone." >&2
+  echo "       Mobile hotspots and guest Wi-Fi often drop VPN gateways; switch uplink, then retry: fvpn up $name" >&2
+  return 1
+}
+
+# Print the log only when this run actually added something: otherwise the tail shows a previous
+# session and reads like the current attempt got that far.
+dump_log() {   # $1 = log size captured before the attempt
+  local now
+  now=$(/usr/bin/stat -f %z "$LOG" 2>/dev/null || echo 0)
+  if [ "${1:-0}" = "$now" ]; then
+    echo "note: openfortivpn wrote nothing new to $LOG (its output is buffered until exit)," >&2
+    echo "      so this run died at the link/TLS/login stage - not an unapproved push." >&2
+    return 0
+  fi
+  echo "last log lines ($LOG):" >&2
+  /usr/bin/tail -n 12 "$LOG" >&2 2>/dev/null || true
+}
+
 show_status() {
   if tunnel_up; then
     echo "connected  ip=$(/sbin/ifconfig ppp0 | /usr/bin/awk '/inet /{print $2; exit}')"
@@ -502,12 +548,16 @@ case "$action" in
       echo "ERROR: ppp0 already exists (FortiClient or another tunnel is up); disconnect it first" >&2
       exit 1
     fi
+    # Probe the gateway BEFORE the log line, the intent record and the "approve the push"
+    # message: if the uplink cannot reach it there is no push to approve and nothing to wait for.
+    preflight_gateway || exit 1
     [ -f "$LOG" ] || : > "$LOG" 2>/dev/null || true
     /bin/chmod 600 "$LOG" 2>/dev/null || true   # log holds gateway, user, DNS, addresses
+    log_size=$(/usr/bin/stat -f %z "$LOG" 2>/dev/null || echo 0)
     # No --persistent: openfortivpn's persistent loop re-runs run_tunnel every <interval>
     # whatever the reason, so a stale keychain password would hammer the gateway every
     # few seconds and trip an AD lockout. One attempt per invocation is the safe default.
-    echo "waiting up to ${wait_s}s: approve the FortiToken push on your phone (or type the OTP with: fvpn manual $name)"
+    echo "waiting up to ${wait_s}s for the tunnel; approve the FortiToken push when your phone gets it (OTP path: fvpn manual $name)"
     # record intent so the user-level watcher knows a connection was requested,
     # plus the moment after which a still-down tunnel counts as a failure (the
     # FortiToken push can ring for a while: the watcher must stay quiet until then)
@@ -537,15 +587,15 @@ case "$action" in
         echo "$name: up"; show_status; exit 0
       fi
       if ! /bin/kill -0 "$ofp_pid" 2>/dev/null; then
-        echo "ERROR: openfortivpn exited before the tunnel came up. Last log lines ($LOG):" >&2
-        /usr/bin/tail -n 12 "$LOG" >&2 2>/dev/null || true
+        echo "ERROR: openfortivpn exited before the tunnel came up." >&2
+        dump_log "$log_size"
         # openfortivpn may have spawned pppd before dying: an orphan pppd holds ppp0
         t=$(tun_pid); [ -n "$t" ] && /bin/kill $t 2>/dev/null || true
         exit 1
       fi
     done
-    echo "ERROR: no tunnel after ${wait_s}s - FortiToken push not approved, or the login was rejected. Last log lines ($LOG):" >&2
-    /usr/bin/tail -n 10 "$LOG" >&2 2>/dev/null || true
+    echo "ERROR: no tunnel after ${wait_s}s (the gateway did answer TCP at the start of the run)." >&2
+    dump_log "$log_size"
     # never leave an orphan behind: it would hold ppp0 and block the next up
     t=$(tun_pid)
     /bin/kill "$ofp_pid" 2>/dev/null || true
@@ -611,6 +661,8 @@ case "$action" in
     if /sbin/ifconfig ppp0 >/dev/null 2>&1; then
       echo "ERROR: ppp0 already exists; run: fvpn down $name" >&2; exit 1
     fi
+    # Same diagnosis as `up`: an unreachable gateway would otherwise just hang on this tty.
+    preflight_gateway || exit 1
     echo "interactive: VPN password first, then the FortiToken code when asked. Ctrl-C aborts."
     # interactive: give the watcher five minutes of silence, not the default window
     _now=$(/bin/date +%s)

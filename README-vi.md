@@ -128,14 +128,16 @@ fvpn logs asia1 40
 | hiện tượng | nguyên nhân / cách sửa |
 | --- | --- |
 | `ERROR: Could not authenticate` | mật khẩu đã đổi (`bash fvpn-setup.sh --reset-cred`), hoặc gateway đòi token mà bạn chưa approve |
-| tunnel không lên, không thấy push | chưa approve trong thời gian chờ, hoặc gateway chuyển sang OTP → `fvpn manual <gateway>` |
+| `ERROR: no TCP connection to <host> (<ip>:443)` | đường mạng hiện tại không tới được gateway — hotspot 4G và Wi-Fi công cộng hay chặn gateway VPN. Login **chưa hề được gửi**, nên không có push nào để approve: đổi đường mạng rồi thử lại. Trước đây `up` chờ hết thời gian rồi đổ lỗi cho push |
+| `ERROR: cannot resolve <host>` | DNS hoặc đường mạng hỏng; login cũng chưa được gửi |
+| tunnel không lên, không thấy push | gateway có trả lời nhưng login không xong: chưa approve trong thời gian chờ, hoặc gateway chuyển sang OTP → `fvpn manual <gateway>`. Nếu openfortivpn không ghi được dòng nào, `up` giờ nói rõ điều đó thay vì in log của phiên cũ |
 | `refuse: … not root-owned` / `group/world writable` | có thứ gì đã thay binary pinned hoặc config — chạy lại `fvpn-setup.sh` |
 | `missing config … (re-run setup)` | gateway chưa cài: thêm profile trong FortiClient rồi chạy lại setup |
 | tunnel chết đúng một ngày cố định mỗi năm | cert gateway đã renew, digest pinned không còn khớp — chạy lại setup |
 | `ERROR: ppp0 already exists` | FortiClient (hoặc tunnel khác) đang bật: `fvpn down` trước |
 | `previous tunnel … is still shutting down` | lần `fvpn up` trước vừa thoát và openfortivpn còn đang dọn dẹp (có thể tới ~1 phút); `up` sẽ chờ chứ không kết nối chồng lên |
 | `ERROR: pid … is still there after 60s` | tiến trình đó không chịu thoát: chạy `fvpn down` (có escalate SIGKILL) rồi `fvpn up` lại |
-| `fvpn up` im lặng, như không làm gì | không còn: `up` giờ trả exit code khác 0 khi không kết nối được — xem `fvpn status` và `fvpn logs <gateway> 40` |
+| `fvpn up` im lặng, như không làm gì | không còn: `up` probe TCP tới gateway trước, không tới được thì thoát khác 0 kèm lý do — nếu vẫn im, xem `fvpn status` và `fvpn logs <gateway> 40` |
 | không thấy notification | bật quyền cho *Script Editor*, xem `~/Library/Logs/fvpn-watch.log` |
 
 Log: `/var/log/fvpn-<gateway>.log` (openfortivpn), `/var/log/fvpn-pinentry.log` (nó hỏi

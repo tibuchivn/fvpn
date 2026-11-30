@@ -49,7 +49,21 @@ while :; do
 done
 EOF
 : > "$E2E/pinentry"
-chmod +x "$E2E/ifconfig" "$E2E/openfortivpn" "$E2E/pinentry"
+# fake resolver + TCP probe for the gateway preflight: the sandbox gateway answers unless a
+# marker file says otherwise, so both "unreachable uplink" and "no DNS" are testable offline
+cat > "$E2E/dscacheutil" <<EOF
+#!/bin/bash
+# fake dscacheutil -q host -a name <name>: nothing resolves while \$E2E/no_dns exists
+[ -f $E2E/no_dns ] && { echo "No host found for \\"\$4\\""; exit 1; }
+printf 'name: %s\\nip_address: 203.0.113.7\\n' "\$4"
+EOF
+cat > "$E2E/nc" <<EOF
+#!/bin/bash
+# fake nc -z: the gateway accepts while \$E2E/gw_closed does not exist
+[ -f $E2E/gw_closed ] && exit 1
+exit 0
+EOF
+chmod +x "$E2E/ifconfig" "$E2E/openfortivpn" "$E2E/pinentry" "$E2E/dscacheutil" "$E2E/nc"
 printf 'host = vpn-test.internetbrands.com\nuser = test\n' > "$E2E/conf/test.conf"
 
 # the helper is embedded in a quoted heredoc: extract it exactly as setup does
@@ -65,13 +79,15 @@ sed -i '' \
   -e "s#^OFP_DIR=/usr/local/libexec/fvpn#OFP_DIR=$E2E#" \
   -e "s#^INTENT=/var/log/fvpn-intent#INTENT=$E2E/intent#" \
   -e "s#/var/log/fvpn-#$E2E/fvpn-#g" \
+  -e "s#/usr/bin/dscacheutil#$E2E/dscacheutil#g" \
+  -e "s#/usr/bin/nc#$E2E/nc#g" \
   -e "s#verify_root_files || exit 1#true#" \
   -e "s#/sbin/ifconfig#$E2E/ifconfig#g" "$E2E/root"
 chmod +x "$E2E/root"
 bash -n "$E2E/root" || { echo "extracted helper has a syntax error"; exit 1; }
 
 start_fake() { env "$@" "$E2E/openfortivpn" -c "$E2E/conf/test.conf" --pinentry=x >/dev/null 2>&1 & echo $!; }
-reset() { scrub; rm -f "$E2E/ppp0_up"; echo "down - $(/bin/date +%s)" > "$E2E/intent"; }
+reset() { scrub; rm -f "$E2E/ppp0_up" "$E2E/gw_closed" "$E2E/no_dns"; echo "down - $(/bin/date +%s)" > "$E2E/intent"; }
 
 echo "== up: a tunnel that is already tearing down is waited for, not reported as success =="
 reset
@@ -105,6 +121,26 @@ echo "== up: a ppp0 that is not ours is still refused =="
 reset; : > "$E2E/ppp0_up"
 out=$("$E2E/root" up test 15 2>&1); rc=$?
 [ $rc = 1 ] && echo "$out" | grep -q 'ERROR: ppp0 already exists' && ok "says ppp0 belongs to someone else" || bad "claimed 'already connected' on a foreign ppp0"
+
+echo "== up: a gateway the network cannot reach is diagnosed, not waited on =="
+reset; : > "$E2E/gw_closed"
+t0=$(/bin/date +%s)
+out=$("$E2E/root" up test 15 2>&1); rc=$?
+el=$(( $(/bin/date +%s) - t0 ))
+echo "   rc=$rc ${el}s: $(echo "$out" | tr '\n' '|')"
+[ $rc = 1 ] && ok "exit 1" || bad "rc=$rc on an unreachable gateway"
+echo "$out" | grep -q 'no TCP connection to vpn-test' && ok "names the gateway it cannot reach" || bad "no reachability diagnosis"
+echo "$out" | grep -q 'did not push anything' && ok "says the push was never requested" || bad "still blames the push approval"
+echo "$out" | grep -q 'waiting up to' && bad "still prints the approve-the-push wait" || ok "no pointless approve wait"
+pgrep -f "$E2E/openfortivpn" >/dev/null && bad "spawned openfortivpn anyway" || ok "openfortivpn never started"
+grep -qx 'down - .*' "$E2E/intent" && ok "intent left as 'down' (watcher stays quiet)" || bad "wrote an up intent"
+[ "$el" -lt 15 ] && ok "fails fast (${el}s)" || bad "took ${el}s"
+
+echo "== up: a gateway host that does not resolve is diagnosed too =="
+reset; : > "$E2E/no_dns"
+out=$("$E2E/root" up test 15 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q 'cannot resolve vpn-test' && ok "DNS failure reported" || bad "DNS failure not reported (rc=$rc)"
+echo "$out" | grep -q 'waiting up to' && bad "still waited for a push" || ok "no wait on a dead resolver"
 
 echo "== down: waits out a real teardown, and keeps it graceful =="
 reset
