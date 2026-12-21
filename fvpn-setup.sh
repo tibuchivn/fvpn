@@ -50,6 +50,15 @@ KEYCHAIN_ITEM="${KEYCHAIN_ITEM:-fvpn-vpn-password}"
 ITEM="$KEYCHAIN_ITEM"
 VPNUSER="$VPN_USER"
 
+# Split-tunnel values (tenant-specific, from fvpn.local.sh). They are baked into the
+# root helper like the gateway values: the installed `fvpn up/status/down` never reads
+# fvpn.local.sh. Empty values are refused - the configs set set-routes=0/set-dns=0, so
+# without them a tunnel would come up carrying no traffic at all.
+SPLIT_ROUTES="${SPLIT_ROUTES:-}"
+SPLIT_DOMAINS="${SPLIT_DOMAINS:-}"
+SPLIT_DNS="${SPLIT_DNS:-}"
+SPLIT_HOSTS="${SPLIT_HOSTS:-}"
+
 # The gateway list is derived from FortiClient's own profiles (SSL VPN only), so adding a
 # profile in FortiClient and re-running this script is all it takes. Falls back to
 # FVPN_GATEWAYS from fvpn.local.sh when the plist is unreadable.
@@ -78,6 +87,49 @@ GATEWAYS=${GATEWAYS% }
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+valid_ipv4() {
+  local IFS=. o
+  case "$1" in ''|*[!0-9.]*) return 1 ;; esac
+  set -- $1
+  [ $# -eq 4 ] || return 1
+  for o in "$@"; do
+    case "$o" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$o" -le 255 ] || return 1
+  done
+  return 0
+}
+
+# Every split value ends up in the root helper (as a shell assignment) and in
+# /etc/resolver file names, so validate them strictly here instead of trusting
+# whatever fvpn.local.sh contains.
+validate_split() {
+  local net addr bits dom ip host
+  [ -n "$SPLIT_ROUTES" ]  || die "set SPLIT_ROUTES in fvpn.local.sh (CIDRs routed through the VPN)"
+  [ -n "$SPLIT_DOMAINS" ] || die "set SPLIT_DOMAINS in fvpn.local.sh (domains resolved by the corp DNS)"
+  [ -n "$SPLIT_DNS" ]     || die "set SPLIT_DNS in fvpn.local.sh (corp DNS server addresses)"
+  for net in $SPLIT_ROUTES; do
+    case "$net" in *[!0-9./]*) die "SPLIT_ROUTES: '$net' is not an IPv4 CIDR" ;; esac
+    addr=${net%/*}; bits=${net#*/}
+    [ "$addr" != "$net" ] || die "SPLIT_ROUTES: '$net' needs a /prefix length (e.g. /24)"
+    valid_ipv4 "$addr" || die "SPLIT_ROUTES: '$net' has an invalid IPv4 address"
+    case "$bits" in ''|*[!0-9]*) die "SPLIT_ROUTES: '$net' has an invalid prefix length" ;; esac
+    [ "$bits" -ge 1 ] && [ "$bits" -le 32 ] || die "SPLIT_ROUTES: '$net' prefix length must be 1..32"
+  done
+  for dom in $SPLIT_DOMAINS; do
+    printf '%s' "$dom" | /usr/bin/grep -Eq \
+      '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$' \
+      || die "SPLIT_DOMAINS: '$dom' is not a domain name"
+  done
+  for ip in $SPLIT_DNS; do
+    valid_ipv4 "$ip" || die "SPLIT_DNS: '$ip' is not an IPv4 address"
+  done
+  for host in $SPLIT_HOSTS; do
+    printf '%s' "$host" | /usr/bin/grep -Eq \
+      '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$' \
+      || die "SPLIT_HOSTS: '$host' is not a hostname"
+  done
+}
 
 # ---------------------------------------------------------------- helpers
 
@@ -182,6 +234,8 @@ if [ "${FVPN_LIB_ONLY:-0}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
 
 # ---------------------------------------------------------------- main
 
+validate_split
+
 say "== 1/7 sudo (your macOS password) =="
 sudo -v
 
@@ -240,8 +294,13 @@ port = 443
 username = $VPNUSER
 
 trusted-cert = $fp
-set-dns = 1
-pppd-use-peerdns = 1
+# split tunnel: openfortivpn configures neither routes nor DNS (and 1.24 has no
+# add-route option). fvpn-root adds SPLIT_ROUTES + /32 host routes via ppp0 and
+# writes /etc/resolver/<domain> entries, leaving the default route on the uplink.
+set-dns = 0
+pppd-use-peerdns = 0
+set-routes = 0
+half-internet-routes = 0
 EOF
   sudo install -m 600 -o root -g wheel "$TMP/$n.conf" "$CONFDIR/$n.conf"
 done < "$TMP/fps"
@@ -356,6 +415,15 @@ OFP=/usr/local/libexec/fvpn/openfortivpn
 PINENTRY=/usr/local/libexec/fvpn-pinentry
 OFP_DIR=/usr/local/libexec/fvpn
 INTENT=/var/log/fvpn-intent   # read by the user-level watcher (ai.fvpn.watch)
+# split-tunnel values baked in from fvpn.local.sh by the setup script
+SPLIT_ROUTES="__SPLIT_ROUTES__"
+SPLIT_DOMAINS="__SPLIT_DOMAINS__"
+SPLIT_DNS="__SPLIT_DNS__"
+SPLIT_HOSTS="__SPLIT_HOSTS__"
+RESOLVER_DIR=/etc/resolver
+SPLIT_STATE=/var/log/fvpn-split   # /32 host routes added for SPLIT_HOSTS
+ROUTE=/sbin/route
+DIG=/usr/bin/dig
 
 usage() { echo "usage: fvpn-root list | up <gateway> [seconds] | down [gateway] | manual <gateway> | status | logs <gateway> [lines]" >&2; exit 2; }
 action="${1:-}"; name="${2:-}"; arg3="${3:-}"
@@ -438,6 +506,113 @@ tun_pid() {
 }
 
 tunnel_up() { /sbin/ifconfig ppp0 2>/dev/null | /usr/bin/grep -q 'inet '; }
+
+# --- split tunnel -----------------------------------------------------------
+# openfortivpn 1.24 has no add-route option and the gateway pushes no split
+# routes, so the configs set set-routes=0/set-dns=0 and this helper owns both:
+#   routes: SPLIT_ROUTES via `route add -interface ppp0`, plus a /32 per address
+#           of each SPLIT_HOSTS name (resolved via the corp resolver once the
+#           tunnel is up)
+#   DNS:    /etc/resolver/<domain> for SPLIT_DOMAINS only, so the corp resolvers
+#           serve those domains and nothing else; public lookups keep using the
+#           uplink's DNS.
+# The default route is never touched - it stays on the physical interface, which
+# is why the old "wait for default -> ppp0" check is gone.
+
+flush_dns() {
+  /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
+  /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
+}
+
+route_iface() {   # interface the routing table would use for $1
+  "$ROUTE" -n get "$1" 2>/dev/null | /usr/bin/awk '/interface:/{print $2; exit}'
+}
+
+# Per-domain resolver files. 644 on purpose: the helper runs with umask 077 and
+# mDNSResponder must be able to read these; atomic via rename so a half-written
+# file is never consulted.
+write_resolvers() {
+  local d ns order=1 f
+  /bin/mkdir -p "$RESOLVER_DIR" || return 1
+  /bin/chmod 755 "$RESOLVER_DIR" 2>/dev/null || true
+  for d in $SPLIT_DOMAINS; do
+    f="$RESOLVER_DIR/$d"
+    {
+      for ns in $SPLIT_DNS; do printf 'nameserver %s\n' "$ns"; done
+      printf 'search_order %s\n' "$order"
+      printf 'timeout 2\n'
+    } > "$f.tmp" || return 1
+    /bin/chmod 644 "$f.tmp" || return 1
+    /bin/mv -f "$f.tmp" "$f" || return 1
+    order=$((order+1))
+  done
+}
+
+# Install the split state once ppp0 has an address. Idempotent (delete-then-add),
+# so a stale route left by a crashed session is replaced instead of failing.
+apply_split() {
+  local net host ip first_ns resolved rc=0
+  for net in $SPLIT_ROUTES; do
+    "$ROUTE" -n delete -net "$net" >/dev/null 2>&1 || true
+    if ! "$ROUTE" -n add -net "$net" -interface ppp0 >/dev/null 2>&1; then
+      echo "ERROR: could not add route $net via ppp0" >&2
+      rc=1
+    fi
+  done
+  [ "$rc" = 0 ] || return 1
+  write_resolvers || { echo "ERROR: could not write $RESOLVER_DIR files" >&2; return 1; }
+  : > "$SPLIT_STATE" 2>/dev/null || true
+  /bin/chmod 600 "$SPLIT_STATE" 2>/dev/null || true
+  first_ns=${SPLIT_DNS%% *}
+  for host in $SPLIT_HOSTS; do
+    resolved=$("$DIG" +short +time=2 +tries=1 A "$host" "@$first_ns" 2>/dev/null \
+               | /usr/bin/grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' || true)
+    if [ -z "$resolved" ]; then
+      echo "WARNING: $host did not resolve via $first_ns - no route added for it" >&2
+      continue
+    fi
+    for ip in $resolved; do
+      "$ROUTE" -n delete -host "$ip" >/dev/null 2>&1 || true
+      if "$ROUTE" -n add -host "$ip" -interface ppp0 >/dev/null 2>&1; then
+        printf '%s\n' "$ip" >> "$SPLIT_STATE"
+      else
+        echo "ERROR: could not add host route $ip ($host) via ppp0" >&2
+        rc=1
+      fi
+    done
+  done
+  flush_dns
+  return $rc
+}
+
+# Remove every route/resolver file the helper added. Safe to call when nothing is
+# up (it is how stale state from a crashed session or a dead tunnel is cleared).
+remove_split() {
+  local net ip d
+  for net in $SPLIT_ROUTES; do
+    "$ROUTE" -n delete -net "$net" >/dev/null 2>&1 || true
+  done
+  if [ -r "$SPLIT_STATE" ]; then
+    while IFS= read -r ip; do
+      case "$ip" in ''|*[!0-9.]*) continue ;; esac
+      "$ROUTE" -n delete -host "$ip" >/dev/null 2>&1 || true
+    done < "$SPLIT_STATE"
+  fi
+  /bin/rm -f "$SPLIT_STATE" 2>/dev/null || true
+  for d in $SPLIT_DOMAINS; do
+    /bin/rm -f "$RESOLVER_DIR/$d" "$RESOLVER_DIR/$d.tmp" 2>/dev/null || true
+  done
+  flush_dns
+}
+
+stale_resolvers() {   # true when any of our /etc/resolver files is present
+  local d
+  for d in $SPLIT_DOMAINS; do
+    [ -f "$RESOLVER_DIR/$d" ] && return 0
+  done
+  return 1
+}
+
 alive()     { local pid; for pid in "$@"; do /bin/kill -0 "$pid" 2>/dev/null && return 0; done; return 1; }
 wait_gone() {  # wait_gone <half-seconds> <pid>... ; succeeds once none of them is left
   local n=$1 i=0; shift
@@ -501,13 +676,43 @@ dump_log() {   # $1 = log size captured before the attempt
 }
 
 show_status() {
+  local net d have total
   if tunnel_up; then
     echo "connected  ip=$(/sbin/ifconfig ppp0 | /usr/bin/awk '/inet /{print $2; exit}')"
+    have=""
+    for net in $SPLIT_ROUTES; do
+      [ "$(route_iface "$net")" = ppp0 ] && have="$have $net"
+    done
+    echo "routes -> ppp0:${have:- none}"
     /usr/sbin/netstat -rn -f inet 2>/dev/null | /usr/bin/awk '$1=="default"{print "default -> "$NF; exit}'
-    /usr/sbin/scutil --dns 2>/dev/null | /usr/bin/awk '/nameserver\[0\]/{print "dns "$3; exit}'
+    have=0; total=0
+    for d in $SPLIT_DOMAINS; do
+      total=$((total+1))
+      [ -f "$RESOLVER_DIR/$d" ] && have=$((have+1))
+    done
+    echo "split dns: $have/$total domains -> $SPLIT_DNS"
   else
     echo "disconnected"
+    if stale_resolvers; then
+      echo "note: stale split-dns files in $RESOLVER_DIR; run 'fvpn down' to clean them up"
+    fi
   fi
+}
+
+# Stop the openfortivpn process this run spawned and its pppd, waiting out a real
+# teardown instead of leaving a ghost behind.
+stop_ofp() {   # uses $ofp_pid; logs to $LOG
+  local t p
+  t=$(tun_pid)
+  /bin/kill "$ofp_pid" 2>/dev/null || true
+  if ! wait_gone 120 "$ofp_pid"; then
+    echo "WARNING: pid $ofp_pid ignored SIGTERM for 60s (see $LOG); sending SIGKILL" >&2
+    /bin/kill -9 "$ofp_pid" 2>/dev/null || true
+    wait_gone 10 "$ofp_pid" || echo "WARNING: pid $ofp_pid survived SIGKILL" >&2
+  fi
+  p=$(gw_pids)
+  [ -n "$p" ] && { /bin/kill $p 2>/dev/null || true; wait_gone 20 $p || true; }
+  [ -n "$t" ] && { /bin/kill $t 2>/dev/null || true; wait_gone 20 $t || true; }
 }
 
 case "$action" in
@@ -548,6 +753,9 @@ case "$action" in
       echo "ERROR: ppp0 already exists (FortiClient or another tunnel is up); disconnect it first" >&2
       exit 1
     fi
+    # stale split state from a crashed session or a dead tunnel (resolver files
+    # survive a reboot; routes do not outlive ppp0): clear it before connecting
+    remove_split
     # Probe the gateway BEFORE the log line, the intent record and the "approve the push"
     # message: if the uplink cannot reach it there is no push to approve and nothing to wait for.
     preflight_gateway || exit 1
@@ -572,15 +780,15 @@ case "$action" in
       i=$((i+1))
       /bin/sleep 0.5
       if /sbin/ifconfig ppp0 2>/dev/null | /usr/bin/grep -q 'inet '; then
-        # routes land a moment after the interface: report the real default route
-        j=0
-        while [ $j -lt 12 ]; do
-          if /usr/sbin/netstat -rn -f inet 2>/dev/null \
-             | /usr/bin/awk '$1=="default"{print $NF; exit}' | /usr/bin/grep -qx ppp0; then
-            break
-          fi
-          j=$((j+1)); /bin/sleep 0.5
-        done
+        # split tunnel: openfortivpn configures no routes and no DNS (set-routes=0,
+        # set-dns=0), so wait for OUR routes instead of the default route - the
+        # default route deliberately stays on the physical uplink.
+        if ! apply_split; then
+          echo "ERROR: ppp0 came up but the split routes/DNS could not be installed; tearing the tunnel down." >&2
+          remove_split
+          stop_ofp
+          exit 1
+        fi
         # mark the request as having really connected: the watcher needs this to tell
         # a drop (banner) from an attempt that never got a tunnel (already reported here)
         printf 'up %s %s %s ok\n' "$name" "$_now" "$(( _now + wait_s + 15 ))" > "$INTENT" 2>/dev/null || true
@@ -589,6 +797,7 @@ case "$action" in
       if ! /bin/kill -0 "$ofp_pid" 2>/dev/null; then
         echo "ERROR: openfortivpn exited before the tunnel came up." >&2
         dump_log "$log_size"
+        remove_split
         # openfortivpn may have spawned pppd before dying: an orphan pppd holds ppp0
         t=$(tun_pid); [ -n "$t" ] && /bin/kill $t 2>/dev/null || true
         exit 1
@@ -597,16 +806,8 @@ case "$action" in
     echo "ERROR: no tunnel after ${wait_s}s (the gateway did answer TCP at the start of the run)." >&2
     dump_log "$log_size"
     # never leave an orphan behind: it would hold ppp0 and block the next up
-    t=$(tun_pid)
-    /bin/kill "$ofp_pid" 2>/dev/null || true
-    if ! wait_gone 120 "$ofp_pid"; then
-      echo "WARNING: pid $ofp_pid ignored SIGTERM for 60s (see $LOG); sending SIGKILL" >&2
-      /bin/kill -9 "$ofp_pid" 2>/dev/null || true
-      wait_gone 10 "$ofp_pid" || echo "WARNING: pid $ofp_pid survived SIGKILL" >&2
-    fi
-    p=$(gw_pids)
-    [ -n "$p" ] && { /bin/kill $p 2>/dev/null || true; wait_gone 20 $p || true; }
-    [ -n "$t" ] && { /bin/kill $t 2>/dev/null || true; wait_gone 20 $t || true; }
+    remove_split
+    stop_ofp
     exit 1
     ;;
   down)
@@ -627,6 +828,7 @@ case "$action" in
         /bin/kill $t 2>/dev/null || true
         wait_gone 20 $t || { echo "ERROR: orphan pppd $t survived SIGTERM" >&2; exit 1; }
       fi
+      remove_split
       echo "not running"; show_status; exit 0
     fi
     t=$(tun_pid)
@@ -642,6 +844,7 @@ case "$action" in
       wait_gone 10 $p || echo "ERROR: pid $p survived SIGKILL" >&2
     fi
     [ -n "$t" ] && { /bin/kill $t 2>/dev/null || true; wait_gone 20 $t || true; }
+    remove_split
     echo "$label: down"; show_status
     # if ppp0 survives, say so instead of pretending it worked
     if /sbin/ifconfig ppp0 >/dev/null 2>&1; then
@@ -663,11 +866,35 @@ case "$action" in
     fi
     # Same diagnosis as `up`: an unreachable gateway would otherwise just hang on this tty.
     preflight_gateway || exit 1
+    remove_split
     echo "interactive: VPN password first, then the FortiToken code when asked. Ctrl-C aborts."
     # interactive: give the watcher five minutes of silence, not the default window
     _now=$(/bin/date +%s)
     printf 'up %s %s %s\n' "$name" "$_now" "$(( _now + 300 ))" > "$INTENT" 2>/dev/null || true
     /bin/chmod 644 "$INTENT" 2>/dev/null || true
+    # The split routes/DNS still have to be installed, but openfortivpn needs the
+    # foreground for the password/OTP prompts. A background subshell watches the
+    # process: after `exec` the pid is unchanged, so it applies the split state once
+    # ppp0 has an address and cleans it up when openfortivpn exits (or we get
+    # INT/TERM). `$$` inside the subshell is still this script's pid.
+    (
+      trap 'remove_split; exit 0' INT TERM
+      _p=$$
+      _i=0
+      while [ $_i -lt 600 ]; do
+        _i=$((_i+1)); /bin/sleep 0.5
+        /bin/kill -0 "$_p" 2>/dev/null || exit 0
+        if /sbin/ifconfig ppp0 2>/dev/null | /usr/bin/grep -q 'inet '; then
+          if apply_split; then
+            printf 'up %s %s %s ok\n' "$name" "$_now" "$(( _now + 300 ))" > "$INTENT" 2>/dev/null || true
+            echo "$name: up"; show_status
+            break
+          fi
+        fi
+      done
+      while /bin/kill -0 "$_p" 2>/dev/null; do /bin/sleep 1; done
+      remove_split
+    ) &
     exec "$OFP" -c "$CONF"
     ;;
   logs)
@@ -700,7 +927,11 @@ esac
 EOS
 
 FVPN_GW_PREFIX="$GATEWAY_PREFIX" FVPN_GW_DOMAIN="$GATEWAY_DOMAIN" \
-  /usr/bin/perl -pi -e 's/__PREFIX__/$ENV{FVPN_GW_PREFIX}/g; s/__DOMAIN__/$ENV{FVPN_GW_DOMAIN}/g' "$TMP/fvpn-root"
+FVPN_SPLIT_ROUTES="$SPLIT_ROUTES" FVPN_SPLIT_DOMAINS="$SPLIT_DOMAINS" \
+FVPN_SPLIT_DNS="$SPLIT_DNS" FVPN_SPLIT_HOSTS="$SPLIT_HOSTS" \
+  /usr/bin/perl -pi -e 's/__PREFIX__/$ENV{FVPN_GW_PREFIX}/g; s/__DOMAIN__/$ENV{FVPN_GW_DOMAIN}/g;
+                        s/__SPLIT_ROUTES__/$ENV{FVPN_SPLIT_ROUTES}/g; s/__SPLIT_DOMAINS__/$ENV{FVPN_SPLIT_DOMAINS}/g;
+                        s/__SPLIT_DNS__/$ENV{FVPN_SPLIT_DNS}/g; s/__SPLIT_HOSTS__/$ENV{FVPN_SPLIT_HOSTS}/g' "$TMP/fvpn-root"
 
 cat > "$TMP/fvpn" <<'EOS'
 #!/bin/bash

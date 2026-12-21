@@ -12,7 +12,7 @@ What you get:
 | `fvpn up <gateway> [seconds]` | connect (waits for the FortiToken approval, default 30s) |
 | `fvpn down [gateway]` | disconnect (gateway is optional — there is only one tunnel) |
 | `fvpn manual <gateway>` | interactive fallback: type password + OTP in a terminal |
-| `fvpn status` | `connected ip=…` / `default -> ppp0` / `dns …`, or `disconnected` |
+| `fvpn status` | `connected ip=…` / `routes -> ppp0: …` / `default -> en0` / `split dns: 4/4 …`, or `disconnected` |
 | `fvpn list` | gateways installed here, marking the connected one |
 | `fvpn logs <gateway> [lines]` | tail `/var/log/fvpn-<gateway>.log` |
 
@@ -89,10 +89,47 @@ you never need to run `fvpn down` just to stop a notification.
 A tunnel that is up but passes no traffic is handled separately: when `ppp0` exists and no
 `DNS_PROBE` address answers for `DNS_FAIL_MAX` consecutive checks (default 3, i.e. about
 three minutes), the watcher posts **VPN dead** and then runs `fvpn down` itself, so the dead
-tunnel stops holding the default route and your normal connection comes back. `DNS_PROBE`
+tunnel's split routes and `/etc/resolver` files are removed. `DNS_PROBE`
 may list several addresses — the tunnel is only considered dead when none of them answer, so
 one filtered host cannot kill a working tunnel. Set `DNS_AUTODOWN=0` in `fvpn.local.sh` to
 keep the banner but leave the tunnel alone.
+
+## Split tunnel
+
+Only the corporate networks go through the VPN; everything else (default route, public
+DNS, your normal internet) stays on the physical uplink. The values live in
+`fvpn.local.sh` and are baked into the root helper at install time:
+
+| variable | meaning |
+| --- | --- |
+| `SPLIT_ROUTES` | CIDRs routed via `ppp0` (e.g. `10.10.10.0/24 10.20.72.0/24`) |
+| `SPLIT_DOMAINS` | domains resolved by the corporate DNS via `/etc/resolver/<domain>`; subdomains are covered (`webmd.com` also matches `portal.webmd.com`) |
+| `SPLIT_DNS` | corporate DNS servers written into those resolver files |
+| `SPLIT_HOSTS` | names that resolve through the corporate DNS to public addresses: resolved after the tunnel is up and reached through a `/32` route via `ppp0` |
+
+How it is wired: the generated configs set `set-routes = 0`, `set-dns = 0` and
+`pppd-use-peerdns = 0` so `openfortivpn` only brings `ppp0` up (1.24 has no `add-route`
+option and the gateway pushes no split routes). `fvpn-root` owns the rest:
+
+* `up` adds `SPLIT_ROUTES` via `route add -net <cidr> -interface ppp0`, writes the resolver
+  files (mode 644, atomically), resolves each `SPLIT_HOSTS` name with `dig @<first
+  SPLIT_DNS>` and adds a `-host` route per address (recorded in `/var/log/fvpn-split`),
+  then flushes the DNS cache. Stale state from a crashed session is cleared first.
+* `down` (and a failed `up`) deletes those routes, the recorded host routes and the
+  resolver files, and flushes the cache again.
+* `manual` installs/removes the same state from a background subshell around the
+  interactive `openfortivpn`, because the password/OTP prompts need the terminal.
+* The default route is never touched, so "default -> ppp0" is no longer expected — that is
+  why `status` shows `routes -> ppp0: …` and `default -> en0`.
+
+Check it after `fvpn up <gateway>`:
+
+```bash
+fvpn status                            # routes -> ppp0: 10.10.10.0/24 10.20.72.0/24
+netstat -rn -f inet | grep ppp0        # only the split routes
+scutil --dns | grep -A3 webmd.com      # per-domain resolver 10.10.10.20/21
+curl -s https://ifconfig.me            # the uplink's public IP, not the gateway's
+```
 
 ## Usage
 
@@ -143,6 +180,10 @@ fvpn logs asia1 40
 | `previous tunnel … is still shutting down` | an earlier `fvpn up` exited and openfortivpn is still tearing down (it can take ~1 minute); `up` waits instead of connecting over it |
 | `ERROR: pid … is still there after 60s` | that teardown never finished: `fvpn down` (it escalates to SIGKILL), then `fvpn up` again |
 | `fvpn up` is silent or seems to do nothing | it never is: `up` probes TCP to the gateway first and exits non-zero with the reason when this network cannot reach it; otherwise check `fvpn status` and `fvpn logs <gateway> 40` |
+| internal hostnames do not resolve, public sites are fine | resolver files missing: `fvpn status` shows `split dns: 0/4 …`; check `/etc/resolver/<domain>` exists and `scutil --dns` lists it. `fvpn down` then `fvpn up <gateway>` rewrites them |
+| internal hostnames hang while disconnected | stale `/etc/resolver` files from a killed session: `fvpn down` (even when idle) removes them; `fvpn status` prints a note when it sees them |
+| a public website is slow or unreachable after `up` | this build never changes the default route or the system DNS; check another client (FortiClient, a second VPN) that may own the default route: `netstat -rn -f inet \| awk '$1=="default"'` |
+| `ERROR: ppp0 came up but the split routes/DNS could not be installed` | `route` or `/etc/resolver` write failed — the helper already tore the tunnel down; check `fvpn logs <gateway> 40` and that `/etc` is writable by root |
 | notifications never appear | allow notifications for *Script Editor*, and check `~/Library/Logs/fvpn-watch.log` |
 
 Logs: `/var/log/fvpn-<gateway>.log` (openfortivpn), `/var/log/fvpn-pinentry.log`
@@ -204,8 +245,10 @@ expires within 21 days, which is the moment to plan that run.
 launchctl bootout gui/$(id -u)/ai.fvpn.watch 2>/dev/null
 rm -f ~/Library/LaunchAgents/ai.fvpn.watch.plist
 sudo rm -f /etc/sudoers.d/fvpn /usr/local/bin/fvpn /usr/local/sbin/fvpn-root \
-           /usr/local/libexec/fvpn-pinentry /var/log/fvpn-intent
+           /usr/local/libexec/fvpn-pinentry /var/log/fvpn-intent /var/log/fvpn-split
 sudo rm -rf /usr/local/libexec/fvpn /usr/local/etc/openfortivpn
+sudo rm -f /etc/resolver/internetbrands.com /etc/resolver/webmdhealth.net \
+           /etc/resolver/webmd.com /etc/resolver/webmdhelios.com   # your SPLIT_DOMAINS
 security delete-generic-password -s "${KEYCHAIN_ITEM:-fvpn-vpn-password}"
 ```
 

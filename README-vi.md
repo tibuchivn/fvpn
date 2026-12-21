@@ -11,7 +11,7 @@ Các lệnh:
 | `fvpn up <gateway> [giây]` | kết nối, chờ approve trên FortiToken (mặc định 30s) |
 | `fvpn down [gateway]` | ngắt (không cần tên — chỉ có một tunnel) |
 | `fvpn manual <gateway>` | dự phòng tương tác: tự gõ mật khẩu + OTP trong terminal |
-| `fvpn status` | `connected ip=…` / `default -> ppp0` / `dns …`, hoặc `disconnected` |
+| `fvpn status` | `connected ip=…` / `routes -> ppp0: …` / `default -> en0` / `split dns: 4/4 …`, hoặc `disconnected` |
 | `fvpn list` | liệt kê gateway đã cài, đánh dấu cái đang kết nối |
 | `fvpn logs <gateway> [dòng]` | xem `/var/log/fvpn-<gateway>.log` |
 
@@ -85,11 +85,47 @@ chỉ để tắt thông báo.
 
 Tunnel còn "up" nhưng không đi được packet nào thì xử lý riêng: khi `ppp0` vẫn tồn tại mà
 không địa chỉ `DNS_PROBE` nào trả lời trong `DNS_FAIL_MAX` lần kiểm liên tiếp (mặc định 3,
-tức khoảng 3 phút), watcher bắn **VPN dead** rồi tự chạy `fvpn down` — tunnel chết không
-còn giữ default route nữa và mạng thường tự trở lại. `DNS_PROBE` có thể liệt kê nhiều địa
-chỉ: chỉ coi là chết khi **tất cả** đều không trả lời, nên một host chặn ICMP không thể kéo
-sập tunnel đang tốt. Đặt `DNS_AUTODOWN=0` trong `fvpn.local.sh` nếu chỉ muốn báo mà không
-ngắt.
+tức khoảng 3 phút), watcher bắn **VPN dead** rồi tự chạy `fvpn down` — tunnel chết được gỡ
+route split và các file `/etc/resolver` của nó. `DNS_PROBE` có thể liệt kê nhiều địa chỉ:
+chỉ coi là chết khi **tất cả** đều không trả lời, nên một host chặn ICMP không thể kéo sập
+tunnel đang tốt. Đặt `DNS_AUTODOWN=0` trong `fvpn.local.sh` nếu chỉ muốn báo mà không ngắt.
+
+## Split tunnel
+
+Chỉ các dải mạng nội bộ đi qua VPN; mọi thứ khác (default route, DNS công cộng, internet
+bình thường) vẫn đi đường mạng vật lý. Giá trị nằm trong `fvpn.local.sh` và được nhúng vào
+root helper lúc cài:
+
+| biến | ý nghĩa |
+| --- | --- |
+| `SPLIT_ROUTES` | các CIDR đi qua `ppp0` (ví dụ `10.10.10.0/24 10.20.72.0/24`) |
+| `SPLIT_DOMAINS` | tên miền phân giải bằng DNS nội bộ qua `/etc/resolver/<domain>`; subdomain cũng được phủ (`webmd.com` phủ luôn `portal.webmd.com`) |
+| `SPLIT_DNS` | địa chỉ DNS nội bộ ghi vào các file resolver đó |
+| `SPLIT_HOSTS` | tên phân giải qua DNS nội bộ nhưng ra địa chỉ public: resolve sau khi tunnel lên rồi thêm route `/32` qua `ppp0` |
+
+Cách nối: config sinh ra đặt `set-routes = 0`, `set-dns = 0` và `pppd-use-peerdns = 0` để
+`openfortivpn` chỉ dựng `ppp0` (bản 1.24 không có option `add-route` và gateway không đẩy
+split route nào). `fvpn-root` làm phần còn lại:
+
+* `up` thêm `SPLIT_ROUTES` bằng `route add -net <cidr> -interface ppp0`, ghi các file
+  resolver (mode 644, ghi atomic), resolve từng tên trong `SPLIT_HOSTS` bằng
+  `dig @<SPLIT_DNS đầu tiên>` rồi thêm route `-host` cho từng địa chỉ (lưu vào
+  `/var/log/fvpn-split`), sau đó xả cache DNS. State cũ từ phiên bị crash được dọn trước.
+* `down` (và `up` thất bại) xoá các route đó, các host route đã ghi, file resolver và xả
+  cache DNS lần nữa.
+* `manual` cài/dọn cùng state đó từ một subshell chạy nền vòng quanh `openfortivpn` tương
+  tác, vì prompt mật khẩu/OTP cần terminal.
+* Default route không bao giờ bị đụng tới, nên không còn chờ "default -> ppp0" nữa — vì vậy
+  `status` hiện `routes -> ppp0: …` và `default -> en0`.
+
+Kiểm sau khi `fvpn up <gateway>`:
+
+```bash
+fvpn status                            # routes -> ppp0: 10.10.10.0/24 10.20.72.0/24
+netstat -rn -f inet | grep ppp0        # chỉ các route split
+scutil --dns | grep -A3 webmd.com      # resolver riêng cho domain 10.10.10.20/21
+curl -s https://ifconfig.me            # IP công cộng của nhà mạng, không phải gateway
+```
 
 ## Sử dụng
 
@@ -138,6 +174,10 @@ fvpn logs asia1 40
 | `previous tunnel … is still shutting down` | lần `fvpn up` trước vừa thoát và openfortivpn còn đang dọn dẹp (có thể tới ~1 phút); `up` sẽ chờ chứ không kết nối chồng lên |
 | `ERROR: pid … is still there after 60s` | tiến trình đó không chịu thoát: chạy `fvpn down` (có escalate SIGKILL) rồi `fvpn up` lại |
 | `fvpn up` im lặng, như không làm gì | không còn: `up` probe TCP tới gateway trước, không tới được thì thoát khác 0 kèm lý do — nếu vẫn im, xem `fvpn status` và `fvpn logs <gateway> 40` |
+| tên miền nội bộ không resolve, web ngoài vẫn bình thường | thiếu file resolver: `fvpn status` hiện `split dns: 0/4 …`; kiểm `/etc/resolver/<domain>` và `scutil --dns`. `fvpn down` rồi `fvpn up <gateway>` ghi lại các file đó |
+| tên miền nội bộ treo trong khi đã ngắt VPN | file `/etc/resolver` còn sót từ phiên bị kill: chạy `fvpn down` (dù đang ngắt) để dọn; `fvpn status` in ghi chú khi thấy chúng |
+| web công cộng chậm/không vào được sau `up` | bản này không đổi default route hay DNS hệ thống; kiểm client khác (FortiClient, VPN thứ hai) chiếm default route: `netstat -rn -f inet \| awk '$1=="default"'` |
+| `ERROR: ppp0 came up but the split routes/DNS could not be installed` | `route` hoặc ghi `/etc/resolver` lỗi — helper đã tự tắt tunnel; xem `fvpn logs <gateway> 40` và đảm bảo root ghi được `/etc` |
 | không thấy notification | bật quyền cho *Script Editor*, xem `~/Library/Logs/fvpn-watch.log` |
 
 Log: `/var/log/fvpn-<gateway>.log` (openfortivpn), `/var/log/fvpn-pinentry.log` (nó hỏi
@@ -196,8 +236,10 @@ của hệ thống + đúng hostname) và pin lại. Setup in cảnh báo khi ce
 launchctl bootout gui/$(id -u)/ai.fvpn.watch 2>/dev/null
 rm -f ~/Library/LaunchAgents/ai.fvpn.watch.plist
 sudo rm -f /etc/sudoers.d/fvpn /usr/local/bin/fvpn /usr/local/sbin/fvpn-root \
-           /usr/local/libexec/fvpn-pinentry /var/log/fvpn-intent
+           /usr/local/libexec/fvpn-pinentry /var/log/fvpn-intent /var/log/fvpn-split
 sudo rm -rf /usr/local/libexec/fvpn /usr/local/etc/openfortivpn
+sudo rm -f /etc/resolver/internetbrands.com /etc/resolver/webmdhealth.net \
+           /etc/resolver/webmd.com /etc/resolver/webmdhelios.com   # các SPLIT_DOMAINS của bạn
 security delete-generic-password -s "${KEYCHAIN_ITEM:-fvpn-vpn-password}"
 ```
 
