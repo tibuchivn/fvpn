@@ -98,7 +98,7 @@ root helper lúc cài:
 
 | biến | ý nghĩa |
 | --- | --- |
-| `SPLIT_ROUTES` | các CIDR đi qua `ppp0` (ví dụ `10.10.10.0/24 10.20.72.0/24`) |
+| `SPLIT_ROUTES` | các CIDR đi qua `ppp0` (ví dụ `10.0.0.0/8 172.16.0.0/12` cho toàn bộ không gian nội bộ 10/8 + 172.16/12) |
 | `SPLIT_DOMAINS` | tên miền phân giải bằng DNS nội bộ qua `/etc/resolver/<domain>`; subdomain cũng được phủ (`webmd.com` phủ luôn `portal.webmd.com`) |
 | `SPLIT_DNS` | địa chỉ DNS nội bộ ghi vào các file resolver đó |
 | `SPLIT_HOSTS` | tên phân giải qua DNS nội bộ nhưng ra địa chỉ public: resolve sau khi tunnel lên rồi thêm route `/32` qua `ppp0` |
@@ -121,7 +121,7 @@ split route nào). `fvpn-root` làm phần còn lại:
 Kiểm sau khi `fvpn up <gateway>`:
 
 ```bash
-fvpn status                            # routes -> ppp0: 10.10.10.0/24 10.20.72.0/24
+fvpn status                            # routes -> ppp0: 10.0.0.0/8 172.16.0.0/12
 netstat -rn -f inet | grep ppp0        # chỉ các route split
 scutil --dns | grep -A3 webmd.com      # resolver riêng cho domain 10.10.10.20/21
 curl -s https://ifconfig.me            # IP công cộng của nhà mạng, không phải gateway
@@ -174,6 +174,7 @@ fvpn logs asia1 40
 | `previous tunnel … is still shutting down` | lần `fvpn up` trước vừa thoát và openfortivpn còn đang dọn dẹp (có thể tới ~1 phút); `up` sẽ chờ chứ không kết nối chồng lên |
 | `ERROR: pid … is still there after 60s` | tiến trình đó không chịu thoát: chạy `fvpn down` (có escalate SIGKILL) rồi `fvpn up` lại |
 | `fvpn up` im lặng, như không làm gì | không còn: `up` probe TCP tới gateway trước, không tới được thì thoát khác 0 kèm lý do — nếu vẫn im, xem `fvpn status` và `fvpn logs <gateway> 40` |
+| host nội bộ (ví dụ RDP tới server `10.x`) timeout dù phân giải tên được | subnet của nó không nằm trong `SPLIT_ROUTES`: `route -n get <ip>` ra `en0` thay vì `ppp0`. Thêm CIDR vào `SPLIT_ROUTES` trong `fvpn.local.sh` rồi chạy lại `fvpn-setup.sh` |
 | tên miền nội bộ không resolve, web ngoài vẫn bình thường | thiếu file resolver: `fvpn status` hiện `split dns: 0/4 …`; kiểm `/etc/resolver/<domain>` và `scutil --dns`. `fvpn down` rồi `fvpn up <gateway>` ghi lại các file đó |
 | tên miền nội bộ treo trong khi đã ngắt VPN | file `/etc/resolver` còn sót từ phiên bị kill: chạy `fvpn down` (dù đang ngắt) để dọn; `fvpn status` in ghi chú khi thấy chúng |
 | web công cộng chậm/không vào được sau `up` | bản này không đổi default route hay DNS hệ thống; kiểm client khác (FortiClient, VPN thứ hai) chiếm default route: `netstat -rn -f inet \| awk '$1=="default"'` |

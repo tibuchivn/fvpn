@@ -102,7 +102,7 @@ DNS, your normal internet) stays on the physical uplink. The values live in
 
 | variable | meaning |
 | --- | --- |
-| `SPLIT_ROUTES` | CIDRs routed via `ppp0` (e.g. `10.10.10.0/24 10.20.72.0/24`) |
+| `SPLIT_ROUTES` | CIDRs routed via `ppp0` (e.g. `10.0.0.0/8 172.16.0.0/12` for the whole internal 10/8 + 172.16/12 space) |
 | `SPLIT_DOMAINS` | domains resolved by the corporate DNS via `/etc/resolver/<domain>`; subdomains are covered (`webmd.com` also matches `portal.webmd.com`) |
 | `SPLIT_DNS` | corporate DNS servers written into those resolver files |
 | `SPLIT_HOSTS` | names that resolve through the corporate DNS to public addresses: resolved after the tunnel is up and reached through a `/32` route via `ppp0` |
@@ -125,7 +125,7 @@ option and the gateway pushes no split routes). `fvpn-root` owns the rest:
 Check it after `fvpn up <gateway>`:
 
 ```bash
-fvpn status                            # routes -> ppp0: 10.10.10.0/24 10.20.72.0/24
+fvpn status                            # routes -> ppp0: 10.0.0.0/8 172.16.0.0/12
 netstat -rn -f inet | grep ppp0        # only the split routes
 scutil --dns | grep -A3 webmd.com      # per-domain resolver 10.10.10.20/21
 curl -s https://ifconfig.me            # the uplink's public IP, not the gateway's
@@ -180,6 +180,7 @@ fvpn logs asia1 40
 | `previous tunnel … is still shutting down` | an earlier `fvpn up` exited and openfortivpn is still tearing down (it can take ~1 minute); `up` waits instead of connecting over it |
 | `ERROR: pid … is still there after 60s` | that teardown never finished: `fvpn down` (it escalates to SIGKILL), then `fvpn up` again |
 | `fvpn up` is silent or seems to do nothing | it never is: `up` probes TCP to the gateway first and exits non-zero with the reason when this network cannot reach it; otherwise check `fvpn status` and `fvpn logs <gateway> 40` |
+| an internal host (e.g. RDP to a `10.x` server) times out while its name resolves | its subnet is not in `SPLIT_ROUTES`: `route -n get <ip>` shows `en0` instead of `ppp0`. Add the CIDR to `SPLIT_ROUTES` in `fvpn.local.sh` and re-run `fvpn-setup.sh` |
 | internal hostnames do not resolve, public sites are fine | resolver files missing: `fvpn status` shows `split dns: 0/4 …`; check `/etc/resolver/<domain>` exists and `scutil --dns` lists it. `fvpn down` then `fvpn up <gateway>` rewrites them |
 | internal hostnames hang while disconnected | stale `/etc/resolver` files from a killed session: `fvpn down` (even when idle) removes them; `fvpn status` prints a note when it sees them |
 | a public website is slow or unreachable after `up` | this build never changes the default route or the system DNS; check another client (FortiClient, a second VPN) that may own the default route: `netstat -rn -f inet \| awk '$1=="default"'` |

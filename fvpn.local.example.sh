@@ -25,7 +25,9 @@ KEYCHAIN_ITEM='fvpn-vpn-password'
 # Split tunnel (always on) ------------------------------------------------------
 # Only these networks are routed through the VPN; the default route and every
 # other destination keep using the physical uplink. Space-separated CIDRs.
-SPLIT_ROUTES='10.10.10.0/24 10.20.72.0/24'
+# 10/8 + 172.16/12 cover every internal subnet (servers, DNS, VPN pool); make sure
+# no network you use (home Wi-Fi, hotspot) sits in those ranges.
+SPLIT_ROUTES='10.0.0.0/8 172.16.0.0/12'
 
 # Domains resolved by the corporate DNS servers (per-domain /etc/resolver files,
 # not a system-wide resolver). Subdomains are covered: webmd.com also matches
