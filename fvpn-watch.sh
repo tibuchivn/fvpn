@@ -14,8 +14,9 @@
 #     dropped"), at most once per request,
 #   * a tunnel that is still up but answers nothing (ppp0 present, no reply from
 #     any DNS_PROBE address for DNS_FAIL_MAX ticks) raises one banner and is then
-#     torn down with `fvpn down`, so the dead tunnel stops holding the default
-#     route. Set DNS_AUTODOWN=0 to keep the banner but skip the teardown.
+#     torn down with `fvpn down`, so the dead tunnel's split routes and per-domain
+#     resolver files are removed. Set DNS_AUTODOWN=0 to keep the banner but skip the
+#     teardown.
 # It never reconnects: retrying blindly is how AD accounts get locked out.
 # Started by the launchd agent ai.fvpn.watch every 60s (see ai.fvpn.watch.plist).
 set -uo pipefail

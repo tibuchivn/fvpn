@@ -32,14 +32,20 @@ Installed artefacts:
 | `/usr/local/sbin/fvpn-root` | root helper: `list`/`up`/`down`/`manual`/`status`/`logs` | `755 root:wheel` |
 | `/usr/local/bin/fvpn` | user wrapper: `sudo -n fvpn-root "$@"` | `755 root:wheel` |
 | `/etc/sudoers.d/fvpn` | `NOPASSWD` for `fvpn-root` only | `440 root:wheel` |
+| `/etc/resolver/<domain>` | per-domain resolver files for the corporate domains, created on `up` and removed on `down` | `644 root:wheel` |
+| `/var/log/fvpn-split` | `/32` host routes added for `SPLIT_HOSTS`, removed on `down` | `600 root:wheel` |
 
 Tenant-specific values (`VPN_USER`, `GATEWAY_DOMAIN`, `GATEWAY_PREFIX`,
-`KEYCHAIN_ITEM`, an optional fixed `FVPN_GATEWAYS` list, and the `DNS_PROBE`
-address used by the watcher) come from `fvpn.local.sh` next to the script. That
-file is **gitignored** — setup aborts with a clear message when it is missing —
-and its values are substituted into the generated helper (`__PREFIX__`,
-`__DOMAIN__`, `__ITEM__` placeholders) at install time, so the installed
-artefacts stay tenant-specific while the tracked script does not.
+`KEYCHAIN_ITEM`, an optional fixed `FVPN_GATEWAYS` list, the `DNS_PROBE`
+address used by the watcher, and the split-tunnel values `SPLIT_ROUTES`,
+`SPLIT_DOMAINS`, `SPLIT_DNS`, `SPLIT_HOSTS`) come from `fvpn.local.sh` next to
+the script. That file is **gitignored** — setup aborts with a clear message when
+it is missing — and its values are substituted into the generated helper
+(`__PREFIX__`, `__DOMAIN__`, `__ITEM__`, `__SPLIT_*__` placeholders) at install
+time, so the installed artefacts stay tenant-specific while the tracked script
+does not. The split values are validated first (IPv4 CIDR, domain, hostname
+grammar) because they are written into the root helper and into
+`/etc/resolver` file names.
 
 A watcher is optional and runs as the ordinary user: `fvpn-watch.sh` plus
 `ai.fvpn.watch.plist` post a local notification when a tunnel that had come up
@@ -251,12 +257,20 @@ misleading message. Re-run setup, or run `sudo -v` before step 7.
 launchd job if you care. This is an operational hygiene issue, not a
 security one; the logs contain no secrets.
 
-### 4.8 The tool does not enforce a split-tunnel / full-tunnel policy
+### 4.8 Split-tunnel policy is a fixed configuration, not enforced at runtime
 
-`set-dns = 1` and `pppd-use-peerdns = 1` are set in the generated configs,
-but the tool does not check whether the tunnel actually becomes the default
-route, nor whether DNS resolves only through the tunnel. It reports the
-observed state via `fvpn status`. Policy enforcement is out of scope.
+The generated configs set `set-routes = 0`, `set-dns = 0` and
+`pppd-use-peerdns = 0`: openfortivpn only brings `ppp0` up, and the root helper
+installs the `SPLIT_ROUTES` networks plus the `/32`s for `SPLIT_HOSTS` via
+`route add -interface ppp0`, and writes `/etc/resolver/<domain>` for
+`SPLIT_DOMAINS`. The default route is never replaced, so everything outside
+those networks keeps using the physical uplink and public DNS.
+
+The tool does not verify after the fact that no other process (another VPN
+client, a Homebrew `openfortivpn`) changed the routing table or DNS. `fvpn
+status` reports the observed split routes and the number of resolver files
+present, and warns about stale resolver files while disconnected. Policy
+enforcement beyond the helper's own `route`/resolver writes is out of scope.
 
 ### 4.9 The tool requires the caller to be an admin (for `sudo -v` during setup)
 
